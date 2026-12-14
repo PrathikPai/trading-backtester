@@ -1,6 +1,8 @@
-﻿import streamlit as st
+﻿import os
+import streamlit as st
 import pandas as pd
 import numpy as np
+import yfinance as yf
 
 st.set_page_config(page_title="SPY Trading Strategy Tester", layout="wide")
 st.title("SPY Moving-Average Strategy vs. Buy & Hold")
@@ -8,8 +10,48 @@ st.caption("Testing whether buying and selling the S&P 500 based on price trends
 
 @st.cache_data
 def load_data():
-    daily = pd.read_csv("spy_daily.csv", index_col="Date", parse_dates=True)
-    mc_bands = pd.read_csv("spy_mc_bands.csv")
+    if os.path.exists("spy_daily.csv"):
+        daily = pd.read_csv("spy_daily.csv", index_col="Date", parse_dates=True)
+    else:
+        daily = yf.download("SPY", start="2005-01-01", auto_adjust=True, progress=False)
+        if isinstance(daily.columns, pd.MultiIndex):
+            daily.columns = daily.columns.get_level_values(0)
+        daily = daily[["Open", "High", "Low", "Close", "Volume"]].dropna()
+
+    if os.path.exists("spy_mc_bands.csv"):
+        mc_bands = pd.read_csv("spy_mc_bands.csv")
+    else:
+        # Compute 50/200 SMA strategy returns and run 5,000-path 20-day circular block bootstrap
+        df = daily[["Close"]].copy()
+        pos = (df["Close"].rolling(50).mean() > df["Close"].rolling(200).mean()).astype(int).shift(1).fillna(0)
+        trade = pos.diff().fillna(0).abs()
+        mkt_ret = df["Close"].pct_change().fillna(0).values
+        strat_ret = (pos.values * mkt_ret) - (trade.values * 0.0005)
+
+        np.random.seed(42)
+        n = len(strat_ret)
+        n_sims, block_size, start_cap = 5000, 20, 10000.0
+        n_blocks = int(np.ceil(n / block_size))
+        offsets = np.arange(block_size)
+
+        def sim_paths(ret_arr):
+            starts = np.random.randint(0, n, size=(n_sims, n_blocks))
+            idx = (starts[:, :, None] + offsets[None, None, :]) % n
+            sampled = ret_arr[idx.reshape(n_sims, -1)[:, :n]]
+            return start_cap * np.cumprod(1 + sampled, axis=1)
+
+        s_paths = sim_paths(strat_ret)
+        b_paths = sim_paths(mkt_ret)
+        mc_bands = pd.DataFrame({
+            "Day": np.arange(n),
+            "Strat_P05": np.percentile(s_paths, 5, axis=0),
+            "Strat_P25": np.percentile(s_paths, 25, axis=0),
+            "Strat_P50": np.percentile(s_paths, 50, axis=0),
+            "Strat_P75": np.percentile(s_paths, 75, axis=0),
+            "Strat_P95": np.percentile(s_paths, 95, axis=0),
+            "BH_P50": np.percentile(b_paths, 50, axis=0),
+        })
+
     return daily, mc_bands
 
 daily_df, mc_bands_df = load_data()
